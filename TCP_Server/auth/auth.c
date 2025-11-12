@@ -2,7 +2,6 @@
 #include "auth.h"
 #include <string.h>
 #include <stdio.h>
-#include <pthread.h>
 
 /**
  * @brief Check if username is already logged in on another client
@@ -39,20 +38,19 @@ int is_username_logged_in_nolock(const char *username, int current_sockfd,
 int processUSER(char *username, int *logged_in, int *current_index,
                 User users[], int user_count,
                 int sockfd, Session *sessions, int max_sessions,
-                pthread_mutex_t *session_mutex)
+                void *session_mutex)
 {
+    (void)session_mutex; // Not used in single-threaded version
+
     if (username == NULL || strlen(username) == 0)
         return 300; // wrong format
 
     printf("USER: username='%s', sockfd=%d, logged_in=%d\n", username, sockfd, *logged_in);
 
-    pthread_mutex_lock(session_mutex);
-
     // Check if already logged in on this session
     if (*logged_in)
     {
         printf(" User already logged in on this session\n");
-        pthread_mutex_unlock(session_mutex);
         return 213; // already logged in
     }
 
@@ -61,14 +59,12 @@ int processUSER(char *username, int *logged_in, int *current_index,
     if (idx == -1)
     {
         printf(" User '%s' not found\n", username);
-        pthread_mutex_unlock(session_mutex);
         return 212; // user not exist
     }
 
     if (users[idx].status == 0)
     {
         printf("User '%s' is blocked\n", username);
-        pthread_mutex_unlock(session_mutex);
         return 211; // user blocked
     }
 
@@ -76,7 +72,6 @@ int processUSER(char *username, int *logged_in, int *current_index,
     if (is_username_logged_in_nolock(username, sockfd, sessions, max_sessions))
     {
         printf("User '%s' already logged in on another client\n", username);
-        pthread_mutex_unlock(session_mutex);
         return 214; // Account already logged in on another client
     }
 
@@ -97,7 +92,6 @@ int processUSER(char *username, int *logged_in, int *current_index,
         }
     }
 
-    pthread_mutex_unlock(session_mutex);
     printf("USER: Login successful for '%s'\n", username);
     return 110; // login success
 }
@@ -119,15 +113,14 @@ int processPOST(char *content, int logged_in)
 /**
  * @brief Process BYE command - now with session cleanup
  */
-int processBYE(int *logged_in, int sockfd, Session *sessions, int max_sessions, pthread_mutex_t *session_mutex)
+int processBYE(int *logged_in, int sockfd, Session *sessions, int max_sessions, void *session_mutex)
 {
+    (void)session_mutex; // Not used in single-threaded version
+
     if (!*logged_in)
         return 221; // not logged in
 
     printf("BYE: sockfd=%d\n", sockfd);
-
-    // Clean up session when logging out
-    pthread_mutex_lock(session_mutex);
 
     *logged_in = 0;
 
@@ -141,8 +134,6 @@ int processBYE(int *logged_in, int sockfd, Session *sessions, int max_sessions, 
             break;
         }
     }
-
-    pthread_mutex_unlock(session_mutex);
 
     return 130; // logout successful
 }

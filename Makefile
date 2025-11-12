@@ -1,13 +1,14 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -pthread -g
-LDFLAGS = -pthread
+CFLAGS = -Wall -Wextra -g
+LDFLAGS =
 
 # Server files
 SERVER_DIR = TCP_Server
 SERVER_SRC = $(SERVER_DIR)/server.c \
              $(SERVER_DIR)/protocol/protocol.c \
              $(SERVER_DIR)/auth/auth.c \
-             $(SERVER_DIR)/user/user.c
+             $(SERVER_DIR)/user/user.c \
+             $(SERVER_DIR)/session/session.c
 
 # Client files
 CLIENT_DIR = TCP_Client
