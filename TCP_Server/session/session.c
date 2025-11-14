@@ -26,6 +26,7 @@ Session *get_sessions(void)
 
 /**
  * @brief Find session index by socket descriptor
+ * @return Session index if found, -1 otherwise
  */
 int find_session_by_sockfd(int sockfd)
 {
@@ -41,6 +42,7 @@ int find_session_by_sockfd(int sockfd)
 
 /**
  * @brief Check if username is already logged in on another client
+ * @return Session index if found, -1 otherwise
  */
 int find_logged_username(const char *username, int exclude_sockfd)
 {
@@ -59,6 +61,7 @@ int find_logged_username(const char *username, int exclude_sockfd)
 
 /**
  * @brief Add a new session
+ * @return Session index if added successfully, -1 if full
  */
 int add_session(int sockfd, struct sockaddr_in addr)
 {
@@ -81,6 +84,7 @@ int add_session(int sockfd, struct sockaddr_in addr)
 
 /**
  * @brief Remove session
+ * @param sockfd Socket file descriptor
  */
 void remove_session(int sockfd)
 {
@@ -96,6 +100,9 @@ void remove_session(int sockfd)
 
 /**
  * @brief Update session login status
+ * @param sockfd Socket file descriptor
+ * @param username Username (can be NULL)
+ * @param logged_in Login status (1 = logged in, 0 = logged out)
  */
 void update_session_login(int sockfd, const char *username, int logged_in)
 {

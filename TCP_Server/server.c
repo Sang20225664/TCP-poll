@@ -6,40 +6,125 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <errno.h>
 #include <sys/poll.h>
-#include <limits.h> // For OPEN_MAX
 
 #include "protocol/protocol.h"
 #include "user/user.h"
-#include "auth/auth.h"
 #include "session/session.h"
 
 #define BACKLOG 20
-#define OPEN_MAX 1024  // Define OPEN_MAX for maximum number of clients
-#define BUFF_SIZE 4096 // Define BUFF_SIZE for buffer size
-#define INFTIM -1      // Define INFTIM for infinite timeout
+#define OPEN_MAX 1024
+#define BUFF_SIZE 4096
+#define INFTIM -1
 
 User users[MAX_USERS];
 int user_count = 0;
 
-// Client state for each connection
+// Client buffer for incomplete commands
 typedef struct
 {
     char buffer[BUFF_SIZE];
     int buffer_len;
-    int logged_in;
-    int current_user_index;
-} ClientState;
+} ClientBuffer;
 
-ClientState client_states[OPEN_MAX];
+ClientBuffer client_buffers[OPEN_MAX];
+
+/**
+ * @brief Handle new client connection
+ */
+void handle_new_connection(int listen_sock, struct pollfd client[], int *maxi)
+{
+    struct sockaddr_in client_addr;
+    socklen_t addrlen = sizeof(client_addr);
+
+    int conn_sock = accept(listen_sock, (struct sockaddr *)&client_addr, &addrlen);
+    if (conn_sock < 0)
+    {
+        perror("accept() error");
+        return;
+    }
+
+    add_session(conn_sock, client_addr);
+    send(conn_sock, "100 Welcome to server\n", 23, 0);
+    printf("[Server] New connection from %s:%d (sockfd=%d)\n",
+           inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port), conn_sock);
+
+    // Find empty slot
+    for (int i = 1; i < OPEN_MAX; i++)
+    {
+        if (client[i].fd < 0)
+        {
+            client[i].fd = conn_sock;
+            client[i].events = POLLIN;
+            if (i > *maxi)
+                *maxi = i;
+            break;
+        }
+    }
+}
+
+/**
+ * @brief Process client data with stream handling
+ */
+void handle_client_data(int sockfd, ClientBuffer *cb, struct pollfd client[], int index)
+{
+    char buf[BUFF_SIZE];
+    int n = recv(sockfd, buf, sizeof(buf) - 1, 0);
+
+    if (n <= 0)
+    {
+        printf("[Server] Client disconnected: sockfd=%d\n", sockfd);
+        close(sockfd);
+        client[index].fd = -1;
+        remove_session(sockfd);
+        cb->buffer_len = 0;
+        return;
+    }
+
+    buf[n] = '\0';
+
+    // Append to client's buffer
+    int space_left = BUFF_SIZE - cb->buffer_len - 1;
+    if (n >= space_left)
+    {
+        printf("[Server] Buffer overflow for client %d\n", sockfd);
+        cb->buffer_len = 0;
+        return;
+    }
+
+    memcpy(cb->buffer + cb->buffer_len, buf, n);
+    cb->buffer_len += n;
+    cb->buffer[cb->buffer_len] = '\0';
+
+    // Process all complete commands (lines ending with \n)
+    char *newline;
+    while ((newline = strchr(cb->buffer, '\n')) != NULL)
+    {
+        *newline = '\0';
+
+        // Remove \r if present
+        int cmd_len = strlen(cb->buffer);
+        if (cmd_len > 0 && cb->buffer[cmd_len - 1] == '\r')
+        {
+            cb->buffer[cmd_len - 1] = '\0';
+        }
+
+        // Process the command
+        if (strlen(cb->buffer) > 0)
+        {
+            process_single_command(cb->buffer, sockfd, users, user_count);
+        }
+
+        // Shift remaining buffer forward
+        int consumed = (newline - cb->buffer) + 1;
+        memmove(cb->buffer, cb->buffer + consumed, cb->buffer_len - consumed);
+        cb->buffer_len -= consumed;
+        cb->buffer[cb->buffer_len] = '\0';
+    }
+}
 
 /**
  * @brief TCP Server Application
- * - description
- *   This is the main function for the TCP server application. It initializes
- *   the server, loads user accounts, and listens for incoming client connections.
- *   For each client connection, it spawns a new process to handle communication.
  */
 int main(int argc, char *argv[])
 {
@@ -56,7 +141,7 @@ int main(int argc, char *argv[])
         exit(EXIT_FAILURE);
     }
 
-    // Load user accounts once
+    // Load user accounts
     user_count = loadAccounts("TCP_Server/account.txt", users, MAX_USERS);
     if (user_count == 0)
     {
@@ -66,25 +151,23 @@ int main(int argc, char *argv[])
     // Initialize sessions
     init_sessions();
 
-    int listen_sock, conn_sock;
-    struct sockaddr_in server_addr, client_addr;
-    int nready;
-
     // Create socket
-    if ((listen_sock = socket(AF_INET, SOCK_STREAM, 0)) == -1)
+    int listen_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_sock == -1)
     {
         perror("socket() error");
         exit(EXIT_FAILURE);
     }
 
-    // Set socket options to reuse address
+    // Set socket options
     int opt = 1;
     if (setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
     {
         perror("setsockopt() error");
     }
 
-    memset(&server_addr, 0, sizeof(server_addr));
+    // Bind
+    struct sockaddr_in server_addr = {0};
     server_addr.sin_family = AF_INET;
     server_addr.sin_port = htons(PORT);
     server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -104,59 +187,36 @@ int main(int argc, char *argv[])
     printf("Server started at port %d...\n", PORT);
     printf("Waiting for connections...\n");
 
-    // Initialize client array
+    // Initialize poll array
     struct pollfd client[OPEN_MAX];
     client[0].fd = listen_sock;
     client[0].events = POLLIN;
+
     for (int i = 1; i < OPEN_MAX; i++)
-    {
-        client[i].fd = -1; // -1 indicates available entry
-    }
-    int maxi = 0; // Max index into client[] array
+        client[i].fd = -1;
 
-    // Initialize client states
-    memset(client_states, 0, sizeof(client_states));
+    int maxi = 0;
+    memset(client_buffers, 0, sizeof(client_buffers));
 
-    // Replace the main loop with poll logic
+    // Main server loop
     while (1)
     {
-        nready = poll(client, maxi + 1, INFTIM);
+        int nready = poll(client, maxi + 1, INFTIM);
         if (nready < 0)
         {
             perror("poll() error");
             break;
         }
 
-        if (client[0].revents & POLLIN) // New client connection
+        // Check for new connections
+        if (client[0].revents & POLLIN)
         {
-            socklen_t addrlen = sizeof(client_addr);
-            conn_sock = accept(listen_sock, (struct sockaddr *)&client_addr, &addrlen);
-            if (conn_sock < 0)
-            {
-                perror("accept() error");
-                continue;
-            }
-            add_session(conn_sock, client_addr);
-            send(conn_sock, "100 Welcome to server\n", 23, 0);
-            printf("[Server] New connection from %s:%d (sockfd=%d)\n",
-                   inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port), conn_sock);
-
-            for (int i = 1; i < OPEN_MAX; i++)
-            {
-                if (client[i].fd < 0)
-                {
-                    client[i].fd = conn_sock; // Save descriptor
-                    client[i].events = POLLIN;
-                    if (i > maxi)
-                        maxi = i; // Update max index
-                    break;
-                }
-            }
-
+            handle_new_connection(listen_sock, client, &maxi);
             if (--nready <= 0)
-                continue; // No more readable descriptors
+                continue;
         }
 
+        // Check existing clients
         for (int i = 1; i <= maxi; i++)
         {
             int sockfd = client[i].fd;
@@ -165,122 +225,7 @@ int main(int argc, char *argv[])
 
             if (client[i].revents & (POLLIN | POLLERR))
             {
-                char buf[BUFF_SIZE];
-                int n = recv(sockfd, buf, sizeof(buf) - 1, 0);
-                if (n <= 0)
-                {
-                    // Connection closed or error
-                    printf("[Server] Client disconnected: sockfd=%d\n", sockfd);
-                    close(sockfd);
-                    client[i].fd = -1;
-                    remove_session(sockfd);
-                }
-                else
-                {
-                    // Append to buffer
-                    buf[n] = '\0';
-                    int space_left = BUFF_SIZE - client_states[i].buffer_len - 1;
-                    if (n < space_left)
-                    {
-                        memcpy(client_states[i].buffer + client_states[i].buffer_len, buf, n);
-                        client_states[i].buffer_len += n;
-                        client_states[i].buffer[client_states[i].buffer_len] = '\0';
-                    }
-
-                    // Process complete commands (lines ending with \n)
-                    char *newline;
-                    while ((newline = strchr(client_states[i].buffer, '\n')) != NULL)
-                    {
-                        *newline = '\0';
-
-                        // Remove \r if present
-                        int cmd_len = strlen(client_states[i].buffer);
-                        if (cmd_len > 0 && client_states[i].buffer[cmd_len - 1] == '\r')
-                        {
-                            client_states[i].buffer[cmd_len - 1] = '\0';
-                        }
-
-                        printf("[Client %d] Command: %s\n", sockfd, client_states[i].buffer);
-
-                        // Parse and process command
-                        char cmd[10] = {0};
-                        char arg[512] = {0};
-                        char res[128];
-
-                        sscanf(client_states[i].buffer, "%9s %511[^\n]", cmd, arg);
-
-                        if (strcmp(cmd, "USER") == 0)
-                        {
-                            int code = processUSER(arg, &client_states[i].logged_in,
-                                                   &client_states[i].current_user_index,
-                                                   users, user_count,
-                                                   sockfd, get_sessions(), MAX_SESSIONS, NULL);
-
-                            if (code == 110)
-                                sprintf(res, "110 Login successful\n");
-                            else if (code == 211)
-                                sprintf(res, "211 Account is blocked\n");
-                            else if (code == 212)
-                                sprintf(res, "212 Account does not exist\n");
-                            else if (code == 213)
-                                sprintf(res, "213 Already logged in\n");
-                            else
-                                sprintf(res, "300 Undefined command\n");
-
-                            send(sockfd, res, strlen(res), 0);
-                        }
-                        else if (strcmp(cmd, "POST") == 0)
-                        {
-                            int code = processPOST(arg, client_states[i].logged_in);
-
-                            if (code == 120)
-                            {
-                                sprintf(res, "120 Post message successful\n");
-                                if (client_states[i].current_user_index >= 0)
-                                {
-                                    printf("[POST] User '%s' posted: %s\n",
-                                           users[client_states[i].current_user_index].name, arg);
-                                }
-                            }
-                            else if (code == 221)
-                                sprintf(res, "221 You must login first\n");
-                            else
-                                sprintf(res, "300 Undefined command\n");
-
-                            send(sockfd, res, strlen(res), 0);
-                        }
-                        else if (strcmp(cmd, "BYE") == 0)
-                        {
-                            int code = processBYE(&client_states[i].logged_in, sockfd,
-                                                  get_sessions(), MAX_SESSIONS, NULL);
-
-                            if (code == 130)
-                            {
-                                sprintf(res, "130 Logout successful\n");
-                                client_states[i].current_user_index = -1;
-                            }
-                            else if (code == 221)
-                                sprintf(res, "221 You must login first\n");
-                            else
-                                sprintf(res, "300 Undefined command\n");
-
-                            send(sockfd, res, strlen(res), 0);
-                        }
-                        else
-                        {
-                            sprintf(res, "300 Undefined command\n");
-                            send(sockfd, res, strlen(res), 0);
-                        }
-
-                        // Shift buffer
-                        int consumed = (newline - client_states[i].buffer) + 1;
-                        memmove(client_states[i].buffer, client_states[i].buffer + consumed,
-                                client_states[i].buffer_len - consumed);
-                        client_states[i].buffer_len -= consumed;
-                        client_states[i].buffer[client_states[i].buffer_len] = '\0';
-                    }
-                }
-
+                handle_client_data(sockfd, &client_buffers[i], client, i);
                 if (--nready <= 0)
                     break;
             }
